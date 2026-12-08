@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.wrangler/
+.DS_Store
+desktop/AppIcon.iconset/
+*.log
+.env
+.env.*
