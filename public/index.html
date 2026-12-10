@@ -2722,16 +2722,13 @@
         if (item.kind === "image" && st === "SUCCEEDED" && ((item.localImages || item.images || []).length)) {
           const imgs = (item.localImages && item.localImages.length) ? item.localImages : (item.images || []);
           mediaHtml = `<div class="gen-img-grid">${imgs.map((u, i) => `<img src="${u}" onclick="openMediaLightbox('image', '${u}', 'Image ${i+1}')" />`).join("")}</div>`;
-          dlLinks = imgs.map((u, i) => {
-            const href = u.startsWith("/api/local/") ? u : `/api/download?url=${encodeURIComponent(u)}&name=${item.id}_${i+1}.png`;
-            return `<a class="mini-btn" style="text-decoration:none;" href="${href}" download="${item.id}_${i+1}.png">⬇ 下载图${imgs.length > 1 ? i+1 : ""}</a>`;
-          }).join("");
+          dlLinks = imgs.map((u, i) => `<button type="button" class="mini-btn" onclick="downloadHistoryMedia('${item.id}', ${i}, this)">⬇ 下载图${imgs.length > 1 ? i+1 : ""}</button>`).join("");
         } else if (item.kind === "video" && st === "SUCCEEDED" && (item.localVideoUrl || item.videoUrl)) {
           const vSrc = item.localVideoUrl || item.videoUrl;
           const isCached = Boolean(item.localVideoUrl);
           mediaHtml = `<video src="${vSrc}" controls playsinline></video>`;
-          const dlHref = isCached ? vSrc : `/api/download?url=${encodeURIComponent(vSrc)}&name=video_${item.id}.mp4`;
-          dlLinks = `<a class="mini-btn" style="text-decoration:none;" href="${dlHref}" download="video_${item.id}.mp4">⬇ 下载 MP4${isCached ? " (已永久缓存)" : ""}</a>`;
+          dlLinks = `<button type="button" class="mini-btn" onclick="downloadHistoryMedia('${item.id}', 0, this)">⬇ 下载 MP4${isCached ? " (已永久缓存)" : ""}</button>`
+            + (isCached ? `<button type="button" class="mini-btn" onclick="revealHistoryMedia('${item.id}')">📂 在 Finder 中显示</button>` : "");
         } else if (st === "FAILED" || st === "CANCELED") {
           mediaHtml = `<div style="padding:20px;text-align:center;color:#ff8a8a;font-size:12px;">生成失败<br/><br/>${item.error || "未知错误"}</div>`;
         } else {
@@ -2813,6 +2810,90 @@
     async function deleteHistory(id) {
       await idbDelete("history", id);
       await loadHistory();
+    }
+
+    function extractLocalOutputName(localUrl) {
+      if (!localUrl || typeof localUrl !== "string") return "";
+      const m = localUrl.match(/[?&]name=([^&]+)/);
+      return m ? decodeURIComponent(m[1]) : "";
+    }
+
+    async function downloadHistoryMedia(id, idx = 0, btnEl = null) {
+      const item = await idbGet("history", id);
+      if (!item) { showError("未找到该历史记录"); return; }
+      if (item.kind === "image") {
+        const localUrl = (item.localImages || [])[idx] || "";
+        const remoteUrl = (item.images || [])[idx] || "";
+        const fname = `image_${item.id}_${idx + 1}.png`;
+        return downloadMediaOutput(extractLocalOutputName(localUrl), remoteUrl, fname, btnEl);
+      }
+      const localName = extractLocalOutputName(item.localVideoUrl || "");
+      const fname = `video_${item.id}.mp4`;
+      return downloadMediaOutput(localName, item.videoUrl || "", fname, btnEl);
+    }
+
+    async function revealHistoryMedia(id) {
+      const item = await idbGet("history", id);
+      if (!item) return;
+      const localName = extractLocalOutputName(item.localVideoUrl || (item.localImages || [])[0] || "");
+      if (localName) await revealLocalOutput(localName);
+    }
+
+    async function downloadMediaOutput(localOutputName, remoteUrl, suggestedName, btnEl) {
+      showError("");
+      if (nativeStateSupported) {
+        const oldText = btnEl ? btnEl.textContent : "";
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = "⏳ 准备保存..."; }
+        try {
+          const res = await fetch("/api/local/save-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ localOutputName, remoteUrl, suggestedName }),
+          });
+          const data = await readJsonSafe(res);
+          if (data.canceled) {
+            if (btnEl) btnEl.textContent = oldText;
+            return;
+          }
+          if (!res.ok || !data.ok) {
+            throw new Error(data.error || "保存失败");
+          }
+          if (btnEl) {
+            btnEl.textContent = "✓ 已保存";
+            setTimeout(() => { btnEl.textContent = oldText; }, 2200);
+          }
+        } catch (err) {
+          showError("下载失败: " + (err.message || err));
+          if (btnEl) btnEl.textContent = oldText;
+        } finally {
+          if (btnEl) btnEl.disabled = false;
+        }
+        return;
+      }
+      // Web browser fallback via Worker proxy with Content-Disposition: attachment
+      const target = remoteUrl || "";
+      if (!target) { showError("无可下载链接"); return; }
+      const a = document.createElement("a");
+      a.href = `/api/download?url=${encodeURIComponent(target)}&name=${encodeURIComponent(suggestedName || "output.mp4")}`;
+      a.download = suggestedName || "output.mp4";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    async function revealLocalOutput(localOutputName) {
+      if (!nativeStateSupported || !localOutputName) return;
+      try {
+        const res = await fetch("/api/local/reveal-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ localOutputName }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok || !data.ok) showError(data.error || "定位文件失败");
+      } catch (err) {
+        showError("定位文件异常: " + (err.message || err));
+      }
     }
 
     function openRecoverModal() {

@@ -346,7 +346,17 @@ final class LocalProxyServer {
         }
         if req.method == "GET" && path == "/api/local/output-file" {
             let name = urlComps.queryItems?.first(where: { $0.name == "name" })?.value ?? ""
-            handleServeLocalOutputFile(fd: fd, name: name, headers: req.headers)
+            let dl = urlComps.queryItems?.first(where: { $0.name == "download" })?.value == "1"
+            let dlName = urlComps.queryItems?.first(where: { $0.name == "filename" })?.value ?? name
+            handleServeLocalOutputFile(fd: fd, name: name, headers: req.headers, downloadName: dl ? dlName : nil)
+            return
+        }
+        if req.method == "POST" && path == "/api/local/save-file" {
+            handleSaveOutputWithDialog(fd: fd, body: req.body)
+            return
+        }
+        if req.method == "POST" && path == "/api/local/reveal-file" {
+            handleRevealLocalOutput(fd: fd, body: req.body)
             return
         }
 
@@ -1267,13 +1277,92 @@ final class LocalProxyServer {
         sendJSON(fd: fd, status: 200, obj: ["ok": !localUrls.isEmpty, "localUrls": localUrls])
     }
 
-    private func handleServeLocalOutputFile(fd: Int32, name: String, headers: [String: String]) {
+    private func handleServeLocalOutputFile(fd: Int32, name: String, headers: [String: String], downloadName: String? = nil) {
         guard !name.isEmpty && !name.contains("/") && !name.contains("..") else {
             sendJSON(fd: fd, status: 400, obj: ["error": "Invalid output filename"])
             return
         }
         let fp = studioDataDir().appendingPathComponent("outputs").appendingPathComponent(name)
-        sendFileWithRange(fd: fd, fileURL: fp, contentType: mimeForFileName(name), headers: headers)
+        sendFileWithRange(fd: fd, fileURL: fp, contentType: mimeForFileName(name), headers: headers, downloadName: downloadName)
+    }
+
+    var onChooseSaveURL: ((String) -> URL?)?
+
+    private func handleSaveOutputWithDialog(fd: Int32, body: Data) {
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Invalid JSON"])
+            return
+        }
+        let localName = (json["localOutputName"] as? String) ?? ""
+        let remoteUrl = (json["remoteUrl"] as? String) ?? ""
+        let suggested = ((json["suggestedName"] as? String) ?? (localName.isEmpty ? "output.mp4" : localName))
+            .replacingOccurrences(of: "[/:]", with: "_", options: .regularExpression)
+
+        var sourceData: Data?
+        var sourceFileURL: URL?
+        if !localName.isEmpty && !localName.contains("/") && !localName.contains("..") {
+            let fp = studioDataDir().appendingPathComponent("outputs").appendingPathComponent(localName)
+            if FileManager.default.fileExists(atPath: fp.path) {
+                sourceFileURL = fp
+            }
+        }
+        if sourceFileURL == nil {
+            guard let u = URL(string: remoteUrl), (remoteUrl.hasPrefix("https://") || remoteUrl.hasPrefix("http://")) else {
+                sendJSON(fd: fd, status: 404, obj: ["ok": false, "error": "本地缓存不存在且无有效下载链接"])
+                return
+            }
+            let res = syncFetch(URLRequest(url: u))
+            if let err = res.error {
+                sendJSON(fd: fd, status: 502, obj: ["ok": false, "error": "远端下载失败: \(err.localizedDescription)"])
+                return
+            }
+            guard res.status >= 200 && res.status < 300 && !res.data.isEmpty else {
+                sendJSON(fd: fd, status: 502, obj: ["ok": false, "error": "远端成片链接已失效或无法访问（HTTP \(res.status)，千问临时 URL 超过 24 小时会自动过期）"])
+                return
+            }
+            sourceData = res.data
+        }
+
+        guard let chooser = onChooseSaveURL else {
+            sendJSON(fd: fd, status: 500, obj: ["ok": false, "error": "保存面板不可用"])
+            return
+        }
+        guard let destURL = chooser(suggested) else {
+            sendJSON(fd: fd, status: 200, obj: ["ok": false, "canceled": true])
+            return
+        }
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            if let src = sourceFileURL {
+                try fm.copyItem(at: src, to: destURL)
+            } else if let data = sourceData {
+                try data.write(to: destURL, options: .atomic)
+            }
+            sendJSON(fd: fd, status: 200, obj: ["ok": true, "savedPath": destURL.path])
+        } catch {
+            sendJSON(fd: fd, status: 500, obj: ["ok": false, "error": "写入文件失败: \(error.localizedDescription)"])
+        }
+    }
+
+    private func handleRevealLocalOutput(fd: Int32, body: Data) {
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let name = json["localOutputName"] as? String,
+              !name.isEmpty && !name.contains("/") && !name.contains("..") else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Invalid filename"])
+            return
+        }
+        let fp = studioDataDir().appendingPathComponent("outputs").appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: fp.path) else {
+            sendJSON(fd: fd, status: 404, obj: ["ok": false, "error": "本地缓存文件不存在"])
+            return
+        }
+        DispatchQueue.main.async {
+            NSWorkspace.shared.activateFileViewerSelecting([fp])
+        }
+        sendJSON(fd: fd, status: 200, obj: ["ok": true, "path": fp.path])
     }
 
     private func currentAppVersion() -> String {
@@ -1536,6 +1625,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         server.onCloseLoginWindow = { [weak self] in
             DispatchQueue.main.async { self?.closeLoginWindow() }
         }
+        server.onChooseSaveURL = { [weak self] suggestedName in
+            let sem = DispatchSemaphore(value: 0)
+            var chosen: URL? = nil
+            DispatchQueue.main.async {
+                let save = NSSavePanel()
+                save.nameFieldStringValue = suggestedName
+                save.canCreateDirectories = true
+                if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+                    save.directoryURL = downloads
+                }
+                if let win = self?.window {
+                    NSApp.activate(ignoringOtherApps: true)
+                    save.beginSheetModal(for: win) { resp in
+                        if resp == .OK { chosen = save.url }
+                        sem.signal()
+                    }
+                } else {
+                    if save.runModal() == .OK { chosen = save.url }
+                    sem.signal()
+                }
+            }
+            sem.wait()
+            return chosen
+        }
         let port = server.start()
 
         setupMenu()
@@ -1652,13 +1765,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         return nil
     }
 
-    // Handle downloads
-    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if let http = navigationResponse.response as? HTTPURLResponse,
-           let disp = http.allHeaderFields["Content-Disposition"] as? String,
-           disp.lowercased().contains("attachment") {
-            decisionHandler(.download)
+    // Handle downloads (both <a download> navigationAction and Content-Disposition navigationResponse)
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
             return
+        }
+        decisionHandler(.allow, preferences)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if let http = navigationResponse.response as? HTTPURLResponse {
+            let disp = http.allHeaderFields.first { String(describing: $0.key).lowercased() == "content-disposition" }?.value as? String
+            if let d = disp, d.lowercased().contains("attachment") {
+                decisionHandler(.download)
+                return
+            }
         }
         decisionHandler(.allow)
     }
