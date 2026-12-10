@@ -137,9 +137,11 @@ final class LocalProxyServer {
         let statusText: String = {
             switch status {
             case 200: return "OK"
+            case 206: return "Partial Content"
             case 400: return "Bad Request"
             case 401: return "Unauthorized"
             case 404: return "Not Found"
+            case 416: return "Range Not Satisfiable"
             case 502: return "Bad Gateway"
             default: return "Status"
             }
@@ -313,6 +315,38 @@ final class LocalProxyServer {
         }
         if req.method == "POST" && path == "/api/local/state" {
             handleSaveLocalState(fd: fd, body: req.body)
+            return
+        }
+        if path == "/api/local/history" {
+            if req.method == "GET" { handleGetLocalHistory(fd: fd); return }
+            if req.method == "POST" { handleUpsertLocalHistory(fd: fd, body: req.body); return }
+            if req.method == "DELETE" {
+                let id = urlComps.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+                handleDeleteLocalHistory(fd: fd, id: id)
+                return
+            }
+        }
+        if path == "/api/local/uploads" {
+            if req.method == "GET" { handleGetLocalUploads(fd: fd); return }
+            if req.method == "POST" { handleSaveLocalUpload(fd: fd, headers: req.headers, body: req.body); return }
+            if req.method == "DELETE" {
+                let id = urlComps.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+                handleDeleteLocalUpload(fd: fd, id: id)
+                return
+            }
+        }
+        if req.method == "GET" && path == "/api/local/upload-file" {
+            let id = urlComps.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+            handleServeLocalUploadFile(fd: fd, id: id, headers: req.headers)
+            return
+        }
+        if req.method == "POST" && path == "/api/local/cache-output" {
+            handleCacheOutput(fd: fd, body: req.body)
+            return
+        }
+        if req.method == "GET" && path == "/api/local/output-file" {
+            let name = urlComps.queryItems?.first(where: { $0.name == "name" })?.value ?? ""
+            handleServeLocalOutputFile(fd: fd, name: name, headers: req.headers)
             return
         }
 
@@ -936,6 +970,310 @@ final class LocalProxyServer {
         }
         let merged = mergeAndWritePersistentState(allowedPatch)
         sendJSON(fd: fd, status: 200, obj: ["ok": true, "state": merged])
+    }
+
+    // MARK: - Permanent Local History, Uploads & Cached Outputs
+    private func studioDataDir() -> URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/QianwenMultimodalStudio", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func readJSONArrayUnlocked(_ url: URL) -> [[String: Any]] {
+        guard let data = try? Data(contentsOf: url),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+            return []
+        }
+        return arr
+    }
+
+    private func writeJSONArrayUnlocked(_ url: URL, items: [[String: Any]]) {
+        if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func mimeForFileName(_ name: String, fallback: String = "application/octet-stream") -> String {
+        let lower = name.lowercased()
+        if lower.hasSuffix(".mp4") { return "video/mp4" }
+        if lower.hasSuffix(".mov") { return "video/quicktime" }
+        if lower.hasSuffix(".webm") { return "video/webm" }
+        if lower.hasSuffix(".png") { return "image/png" }
+        if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") { return "image/jpeg" }
+        if lower.hasSuffix(".webp") { return "image/webp" }
+        if lower.hasSuffix(".gif") { return "image/gif" }
+        if lower.hasSuffix(".mp3") { return "audio/mpeg" }
+        if lower.hasSuffix(".wav") { return "audio/wav" }
+        if lower.hasSuffix(".m4a") { return "audio/mp4" }
+        return fallback
+    }
+
+    private func sendFileWithRange(fd: Int32, fileURL: URL, contentType: String, headers: [String: String], downloadName: String? = nil) {
+        guard let data = try? Data(contentsOf: fileURL) else {
+            sendJSON(fd: fd, status: 404, obj: ["error": "File not found"])
+            return
+        }
+        let total = data.count
+        var respHeaders: [String: String] = [
+            "Content-Type": contentType,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=3600"
+        ]
+        if let dn = downloadName, !dn.isEmpty {
+            respHeaders["Content-Disposition"] = "attachment; filename=\"\(dn)\""
+        }
+        if let rangeHdr = headers["range"], rangeHdr.lowercased().hasPrefix("bytes="), total > 0 {
+            let spec = String(rangeHdr.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+            let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                let start = Int(parts[0]) ?? 0
+                let end = parts[1].isEmpty ? (total - 1) : min(total - 1, Int(parts[1]) ?? (total - 1))
+                if start >= 0 && start <= end && start < total {
+                    let slice = data.subdata(in: start..<(end + 1))
+                    respHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+                    sendResponse(fd: fd, status: 206, headers: respHeaders, body: slice)
+                    return
+                }
+            }
+            respHeaders["Content-Range"] = "bytes */\(total)"
+            sendResponse(fd: fd, status: 416, headers: respHeaders, body: Data())
+            return
+        }
+        sendResponse(fd: fd, status: 200, headers: respHeaders, body: data)
+    }
+
+    private func handleGetLocalHistory(fd: Int32) {
+        stateLock.lock()
+        let url = studioDataDir().appendingPathComponent("history.json")
+        let items = readJSONArrayUnlocked(url)
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: ["supported": true, "items": items])
+    }
+
+    private func handleUpsertLocalHistory(fd: Int32, body: Data) {
+        guard let item = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let id = item["id"] as? String, !id.isEmpty else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Missing history item id"])
+            return
+        }
+        stateLock.lock()
+        let url = studioDataDir().appendingPathComponent("history.json")
+        var items = readJSONArrayUnlocked(url)
+        if let idx = items.firstIndex(where: { ($0["id"] as? String) == id }) {
+            items[idx] = item
+        } else {
+            items.insert(item, at: 0)
+        }
+        items.sort {
+            let a = ($0["createdAt"] as? Double) ?? Double(($0["createdAt"] as? Int) ?? 0)
+            let b = ($1["createdAt"] as? Double) ?? Double(($1["createdAt"] as? Int) ?? 0)
+            return a > b
+        }
+        writeJSONArrayUnlocked(url, items: items)
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: ["ok": true])
+    }
+
+    private func handleDeleteLocalHistory(fd: Int32, id: String) {
+        guard !id.isEmpty else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Missing id"])
+            return
+        }
+        stateLock.lock()
+        let url = studioDataDir().appendingPathComponent("history.json")
+        var items = readJSONArrayUnlocked(url)
+        items.removeAll { ($0["id"] as? String) == id }
+        writeJSONArrayUnlocked(url, items: items)
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: ["ok": true])
+    }
+
+    private func parseMultipartFields(contentType: String, body: Data) -> (fields: [String: String], filename: String, fileMime: String, fileData: Data?)? {
+        guard let bRange = contentType.range(of: "boundary=") else { return nil }
+        var boundary = String(contentType[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let semi = boundary.firstIndex(of: ";") { boundary = String(boundary[..<semi]) }
+        boundary = boundary.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        let sep = Data("--\(boundary)".utf8)
+        let crlf2 = Data("\r\n\r\n".utf8)
+
+        var fields: [String: String] = [:]
+        var filename = "upload.bin"
+        var fileMime = "application/octet-stream"
+        var fileData: Data?
+
+        var searchStart = body.startIndex
+        while let startRange = body.range(of: sep, in: searchStart..<body.endIndex) {
+            let partStart = startRange.upperBound
+            guard let nextRange = body.range(of: sep, in: partStart..<body.endIndex) else { break }
+            searchStart = nextRange.lowerBound
+            var part = Data(body[partStart..<nextRange.lowerBound])
+            if part.starts(with: Data("\r\n".utf8)) { part = Data(part.dropFirst(2)) }
+            if part.count >= 2 && part.suffix(2) == Data("\r\n".utf8) { part = Data(part.dropLast(2)) }
+            guard let hEnd = part.range(of: crlf2),
+                  let hStr = String(data: part[part.startIndex..<hEnd.lowerBound], encoding: .utf8) else { continue }
+            let valData = Data(part[hEnd.upperBound..<part.endIndex])
+
+            var fieldName = ""
+            if let nm = hStr.range(of: "name=\"([^\"]+)\"", options: .regularExpression) {
+                let sub = String(hStr[nm])
+                fieldName = String(sub.dropFirst(6).dropLast(1))
+            }
+            if fieldName == "file" {
+                if let fnMatch = hStr.range(of: "filename=\"([^\"]+)\"", options: .regularExpression) {
+                    let sub = String(hStr[fnMatch])
+                    filename = String(sub.dropFirst(10).dropLast(1))
+                }
+                for line in hStr.components(separatedBy: "\r\n") {
+                    if line.lowercased().hasPrefix("content-type:") {
+                        fileMime = line.dropFirst("content-type:".count).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                fileData = valData
+            } else if !fieldName.isEmpty {
+                fields[fieldName] = String(data: valData, encoding: .utf8) ?? ""
+            }
+        }
+        return (fields, filename, fileMime, fileData)
+    }
+
+    private func handleGetLocalUploads(fd: Int32) {
+        stateLock.lock()
+        let url = studioDataDir().appendingPathComponent("uploads.json")
+        let items = readJSONArrayUnlocked(url)
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: ["supported": true, "items": items])
+    }
+
+    private func handleSaveLocalUpload(fd: Int32, headers: [String: String], body: Data) {
+        let ct = headers["content-type"] ?? ""
+        guard let parsed = parseMultipartFields(contentType: ct, body: body),
+              let fileData = parsed.fileData else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Missing multipart file"])
+            return
+        }
+        let rawId = (parsed.fields["id"] ?? "up_\(Int(Date().timeIntervalSince1970 * 1000))")
+            .replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        let name = parsed.fields["name"] ?? parsed.filename
+        let kind = parsed.fields["kind"] ?? "image"
+        let mime = parsed.fields["mime"] ?? parsed.fileMime
+        let createdAt = Int(parsed.fields["createdAt"] ?? "") ?? Int(Date().timeIntervalSince1970 * 1000)
+
+        let origExt = (name as NSString).pathExtension.lowercased().replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+        let ext = !origExt.isEmpty ? ".\(origExt)" : (kind == "video" ? ".mp4" : kind == "audio" ? ".mp3" : ".png")
+        let fileName = "\(rawId)\(ext)"
+
+        let uploadsDir = studioDataDir().appendingPathComponent("uploads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+        let fileURL = uploadsDir.appendingPathComponent(fileName)
+        do {
+            try fileData.write(to: fileURL, options: .atomic)
+        } catch {
+            sendJSON(fd: fd, status: 500, obj: ["ok": false, "error": error.localizedDescription])
+            return
+        }
+
+        let item: [String: Any] = [
+            "id": rawId,
+            "name": name,
+            "kind": kind,
+            "mime": mime,
+            "size": fileData.count,
+            "fileName": fileName,
+            "createdAt": createdAt
+        ]
+        stateLock.lock()
+        let idxURL = studioDataDir().appendingPathComponent("uploads.json")
+        var items = readJSONArrayUnlocked(idxURL)
+        if let idx = items.firstIndex(where: { ($0["id"] as? String) == rawId }) {
+            items[idx] = item
+        } else {
+            items.insert(item, at: 0)
+        }
+        writeJSONArrayUnlocked(idxURL, items: items)
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: ["ok": true, "item": item])
+    }
+
+    private func handleDeleteLocalUpload(fd: Int32, id: String) {
+        guard !id.isEmpty else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Missing id"])
+            return
+        }
+        stateLock.lock()
+        let idxURL = studioDataDir().appendingPathComponent("uploads.json")
+        var items = readJSONArrayUnlocked(idxURL)
+        var fileToDelete: String?
+        if let found = items.first(where: { ($0["id"] as? String) == id }) {
+            fileToDelete = found["fileName"] as? String
+        }
+        items.removeAll { ($0["id"] as? String) == id }
+        writeJSONArrayUnlocked(idxURL, items: items)
+        stateLock.unlock()
+        if let fn = fileToDelete, !fn.contains("/") && !fn.contains("..") {
+            let fp = studioDataDir().appendingPathComponent("uploads").appendingPathComponent(fn)
+            try? FileManager.default.removeItem(at: fp)
+        }
+        sendJSON(fd: fd, status: 200, obj: ["ok": true])
+    }
+
+    private func handleServeLocalUploadFile(fd: Int32, id: String, headers: [String: String]) {
+        guard !id.isEmpty else {
+            sendJSON(fd: fd, status: 400, obj: ["error": "Missing id"])
+            return
+        }
+        stateLock.lock()
+        let items = readJSONArrayUnlocked(studioDataDir().appendingPathComponent("uploads.json"))
+        stateLock.unlock()
+        guard let item = items.first(where: { ($0["id"] as? String) == id }),
+              let fn = item["fileName"] as? String, !fn.contains("/") && !fn.contains("..") else {
+            sendJSON(fd: fd, status: 404, obj: ["error": "Upload not found"])
+            return
+        }
+        let fp = studioDataDir().appendingPathComponent("uploads").appendingPathComponent(fn)
+        let mime = (item["mime"] as? String) ?? mimeForFileName(fn)
+        sendFileWithRange(fd: fd, fileURL: fp, contentType: mime, headers: headers)
+    }
+
+    private func handleCacheOutput(fd: Int32, body: Data) {
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let rawTaskId = json["taskId"] as? String, !rawTaskId.isEmpty,
+              let urls = json["urls"] as? [String], !urls.isEmpty else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Invalid payload"])
+            return
+        }
+        let kind = (json["kind"] as? String) ?? "video"
+        let safeTask = rawTaskId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        let outDir = studioDataDir().appendingPathComponent("outputs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        var localUrls: [String] = []
+        for (i, uStr) in urls.enumerated() {
+            guard let u = URL(string: uStr), (uStr.hasPrefix("https://") || uStr.hasPrefix("http://")) else { continue }
+            let ext = kind == "image" ? "png" : "mp4"
+            let fname = urls.count == 1 ? "\(safeTask).\(ext)" : "\(safeTask)_\(i + 1).\(ext)"
+            let fp = outDir.appendingPathComponent(fname)
+            if FileManager.default.fileExists(atPath: fp.path) {
+                localUrls.append("/api/local/output-file?name=\(urlEncode(fname))")
+                continue
+            }
+            let res = syncFetch(URLRequest(url: u))
+            if res.error == nil && res.status >= 200 && res.status < 300 && res.data.count > 1024 {
+                if (try? res.data.write(to: fp, options: .atomic)) != nil {
+                    localUrls.append("/api/local/output-file?name=\(urlEncode(fname))")
+                }
+            }
+        }
+        sendJSON(fd: fd, status: 200, obj: ["ok": !localUrls.isEmpty, "localUrls": localUrls])
+    }
+
+    private func handleServeLocalOutputFile(fd: Int32, name: String, headers: [String: String]) {
+        guard !name.isEmpty && !name.contains("/") && !name.contains("..") else {
+            sendJSON(fd: fd, status: 400, obj: ["error": "Invalid output filename"])
+            return
+        }
+        let fp = studioDataDir().appendingPathComponent("outputs").appendingPathComponent(name)
+        sendFileWithRange(fd: fd, fileURL: fp, contentType: mimeForFileName(name), headers: headers)
     }
 
     private func currentAppVersion() -> String {

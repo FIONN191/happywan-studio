@@ -382,6 +382,9 @@ export default {
     if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/local/state") {
       return jsonResp({ supported: false });
     }
+    if (url.pathname.startsWith("/api/local/")) {
+      return jsonResp({ supported: false });
+    }
 
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);

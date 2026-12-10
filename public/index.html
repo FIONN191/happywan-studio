@@ -1093,6 +1093,29 @@
       return dbPromise;
     }
     async function idbPut(store, obj) {
+      if (nativeStateSupported) {
+        if (store === "history") {
+          const res = await fetch("/api/local/history", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(obj),
+          });
+          if (!res.ok) throw new Error("保存本地历史失败");
+          return;
+        }
+        if (store === "uploads") {
+          const fd = new FormData();
+          fd.append("id", obj.id);
+          fd.append("name", obj.name || "file");
+          fd.append("kind", obj.kind || "image");
+          fd.append("mime", obj.mime || "application/octet-stream");
+          fd.append("createdAt", String(obj.createdAt || Date.now()));
+          if (obj.blob) fd.append("file", obj.blob, obj.name || "file");
+          const res = await fetch("/api/local/uploads", { method: "POST", body: fd });
+          if (!res.ok) throw new Error("保存本地素材失败");
+          return;
+        }
+      }
       const db = await getDB();
       return new Promise((res, rej) => {
         const tx = db.transaction(store, "readwrite");
@@ -1102,6 +1125,18 @@
       });
     }
     async function idbGetAll(store) {
+      if (nativeStateSupported) {
+        if (store === "history") {
+          const res = await fetch("/api/local/history");
+          const data = await readJsonSafe(res);
+          return Array.isArray(data.items) ? data.items : [];
+        }
+        if (store === "uploads") {
+          const res = await fetch("/api/local/uploads");
+          const data = await readJsonSafe(res);
+          return Array.isArray(data.items) ? data.items : [];
+        }
+      }
       const db = await getDB();
       return new Promise((res, rej) => {
         const tx = db.transaction(store, "readonly");
@@ -1111,6 +1146,10 @@
       });
     }
     async function idbGet(store, id) {
+      if (nativeStateSupported) {
+        const all = await idbGetAll(store);
+        return all.find(x => x.id === id) || null;
+      }
       const db = await getDB();
       return new Promise((res, rej) => {
         const tx = db.transaction(store, "readonly");
@@ -1120,6 +1159,11 @@
       });
     }
     async function idbDelete(store, id) {
+      if (nativeStateSupported) {
+        const ep = store === "history" ? "/api/local/history" : "/api/local/uploads";
+        await fetch(ep + "?id=" + encodeURIComponent(id), { method: "DELETE" });
+        return;
+      }
       const db = await getDB();
       return new Promise((res, rej) => {
         const tx = db.transaction(store, "readwrite");
@@ -1127,6 +1171,33 @@
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
       });
+    }
+
+    async function cacheFinishedOutputLocally(entry) {
+      if (!nativeStateSupported || !entry || entry.status !== "SUCCEEDED") return;
+      try {
+        if (entry.kind === "video" && entry.videoUrl && !entry.localVideoUrl) {
+          const res = await fetch("/api/local/cache-output", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ taskId: entry.id, kind: "video", urls: [entry.videoUrl] }),
+          });
+          const data = await readJsonSafe(res);
+          if (data.ok && data.localUrls?.[0]) {
+            entry.localVideoUrl = data.localUrls[0];
+          }
+        } else if (entry.kind === "image" && (entry.images || []).length && !(entry.localImages || []).length) {
+          const res = await fetch("/api/local/cache-output", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ taskId: entry.id, kind: "image", urls: entry.images }),
+          });
+          const data = await readJsonSafe(res);
+          if (data.ok && Array.isArray(data.localUrls) && data.localUrls.length) {
+            entry.localImages = data.localUrls;
+          }
+        }
+      } catch {}
     }
 
     const blobUrlCache = new Map();
@@ -1558,8 +1629,11 @@
       }
     }
     async function resolveDisplayUrl(item) {
-      if (item.url && (item.url.startsWith("http") || item.url.startsWith("data:"))) return item.url;
+      if (item.url && (item.url.startsWith("http") || item.url.startsWith("data:") || item.url.startsWith("/api/local/"))) return item.url;
       if (item.uploadId) {
+        if (nativeStateSupported) {
+          return "/api/local/upload-file?id=" + encodeURIComponent(item.uploadId);
+        }
         if (blobUrlCache.has(item.uploadId)) return blobUrlCache.get(item.uploadId);
         const rec = await idbGet("uploads", item.uploadId);
         if (rec?.blob) {
@@ -2048,8 +2122,10 @@
           blob: file,
           createdAt: Date.now(),
         });
-        const objUrl = URL.createObjectURL(file);
-        blobUrlCache.set(id, objUrl);
+        const objUrl = nativeStateSupported
+          ? ("/api/local/upload-file?id=" + encodeURIComponent(id))
+          : URL.createObjectURL(file);
+        if (!nativeStateSupported) blobUrlCache.set(id, objUrl);
         if (slot !== "library") applyMediaToSlot(slot, { kind, uploadId: id, url: objUrl, name: file.name });
       }
       if (slot === "library") await loadUploadsGrid();
@@ -2277,17 +2353,24 @@
     async function prepareMediaUrl(item, modelId, apiKey, indexLabel) {
       if (!item.uploadId) return { url: item.url, isOss: item.url.startsWith("oss://") };
       const rec = await idbGet("uploads", item.uploadId);
-      if (!rec?.blob) throw new Error(`本地文件已丢失: ${item.name}`);
+      if (!rec) throw new Error(`本地文件已丢失: ${item.name}`);
+      let blob = rec.blob;
+      if (!blob && nativeStateSupported) {
+        const fRes = await fetch("/api/local/upload-file?id=" + encodeURIComponent(item.uploadId));
+        if (!fRes.ok) throw new Error(`读取本地磁盘素材失败: ${rec.name}`);
+        blob = await fRes.blob();
+      }
+      if (!blob) throw new Error(`本地文件已丢失: ${item.name}`);
 
       // Video & large files (>3.5MB) upload via temporary public HTTPS relay (tmpfile.link)
-      const needRelay = rec.kind === "video" || rec.size > 3_500_000;
+      const needRelay = rec.kind === "video" || (rec.size || blob.size) > 3_500_000;
       if (!needRelay) {
-        return { url: await blobToDataUrl(rec.blob), isOss: false };
+        return { url: await blobToDataUrl(blob), isOss: false };
       }
 
-      setStatus(`正在上传素材 (${indexLabel}: ${rec.name}, ${(rec.size / 1048576).toFixed(1)} MB) 获取临时公网直链...`);
+      setStatus(`正在上传素材 (${indexLabel}: ${rec.name}, ${((rec.size || blob.size) / 1048576).toFixed(1)} MB) 获取临时公网直链...`);
       const fd = new FormData();
-      fd.append("file", rec.blob, rec.name);
+      fd.append("file", blob, rec.name);
       const upRes = await fetch("/api/temp-upload", {
         method: "POST",
         body: fd,
@@ -2506,6 +2589,7 @@
               finishedAt: Date.now(),
             };
             await applyTaskQuotaDeduction(entry, data.usage);
+            await cacheFinishedOutputLocally(entry);
             await idbPut("history", entry);
             await loadHistory();
           }
@@ -2597,6 +2681,7 @@
                 existing.videoUrl = out.video_url;
               }
               await applyTaskQuotaDeduction(existing, data.usage);
+              await cacheFinishedOutputLocally(existing);
             }
             if (st === "FAILED" || st === "CANCELED") existing.error = out.message || out.code || JSON.stringify(out);
             await idbPut("history", existing);
@@ -2634,13 +2719,19 @@
               : `<span class="badge run" data-live-since="${startTs}" data-prefix="⏱ 已运行 ">${elapsedText}</span>`)
           : "";
 
-        if (item.kind === "image" && st === "SUCCEEDED" && (item.images || []).length) {
-          const imgs = item.images || [];
+        if (item.kind === "image" && st === "SUCCEEDED" && ((item.localImages || item.images || []).length)) {
+          const imgs = (item.localImages && item.localImages.length) ? item.localImages : (item.images || []);
           mediaHtml = `<div class="gen-img-grid">${imgs.map((u, i) => `<img src="${u}" onclick="openMediaLightbox('image', '${u}', 'Image ${i+1}')" />`).join("")}</div>`;
-          dlLinks = imgs.map((u, i) => `<a class="mini-btn" style="text-decoration:none;" href="/api/download?url=${encodeURIComponent(u)}&name=${item.id}_${i+1}.png">⬇ 下载图${imgs.length > 1 ? i+1 : ""}</a>`).join("");
-        } else if (item.kind === "video" && st === "SUCCEEDED" && item.videoUrl) {
-          mediaHtml = `<video src="${item.videoUrl}" controls playsinline></video>`;
-          dlLinks = `<a class="mini-btn" style="text-decoration:none;" href="/api/download?url=${encodeURIComponent(item.videoUrl)}&name=video_${item.id}.mp4">⬇ 下载 MP4</a>`;
+          dlLinks = imgs.map((u, i) => {
+            const href = u.startsWith("/api/local/") ? u : `/api/download?url=${encodeURIComponent(u)}&name=${item.id}_${i+1}.png`;
+            return `<a class="mini-btn" style="text-decoration:none;" href="${href}" download="${item.id}_${i+1}.png">⬇ 下载图${imgs.length > 1 ? i+1 : ""}</a>`;
+          }).join("");
+        } else if (item.kind === "video" && st === "SUCCEEDED" && (item.localVideoUrl || item.videoUrl)) {
+          const vSrc = item.localVideoUrl || item.videoUrl;
+          const isCached = Boolean(item.localVideoUrl);
+          mediaHtml = `<video src="${vSrc}" controls playsinline></video>`;
+          const dlHref = isCached ? vSrc : `/api/download?url=${encodeURIComponent(vSrc)}&name=video_${item.id}.mp4`;
+          dlLinks = `<a class="mini-btn" style="text-decoration:none;" href="${dlHref}" download="video_${item.id}.mp4">⬇ 下载 MP4${isCached ? " (已永久缓存)" : ""}</a>`;
         } else if (st === "FAILED" || st === "CANCELED") {
           mediaHtml = `<div style="padding:20px;text-align:center;color:#ff8a8a;font-size:12px;">生成失败<br/><br/>${item.error || "未知错误"}</div>`;
         } else {
@@ -3186,54 +3277,55 @@
       try {
         const res = await fetch("/api/local/state");
         const data = await readJsonSafe(res);
-        if (!data?.supported) return;
-        nativeStateSupported = true;
-        const disk = data.state || {};
-        const pushBack = {};
+        if (data?.supported) {
+          nativeStateSupported = true;
+          const disk = data.state || {};
+          const pushBack = {};
 
-        // 1. API Key: prefer disk, otherwise migrate localStorage -> disk
-        const localKey = (localStorage.getItem("hw_token_plan_key") || "").trim();
-        const diskKey = typeof disk.apiKey === "string" ? disk.apiKey.trim() : "";
-        if (diskKey) {
-          cachedApiKey = diskKey;
-          try { localStorage.setItem("hw_token_plan_key", diskKey); } catch {}
-        } else if (localKey) {
-          cachedApiKey = localKey;
-          pushBack.apiKey = localKey;
-        }
+          // 1. API Key: prefer disk, otherwise migrate localStorage -> disk
+          const localKey = (localStorage.getItem("hw_token_plan_key") || "").trim();
+          const diskKey = typeof disk.apiKey === "string" ? disk.apiKey.trim() : "";
+          if (diskKey) {
+            cachedApiKey = diskKey;
+            try { localStorage.setItem("hw_token_plan_key", diskKey); } catch {}
+          } else if (localKey) {
+            cachedApiKey = localKey;
+            pushBack.apiKey = localKey;
+          }
 
-        // 2. Qianwen Auth State: prefer valid disk state, otherwise migrate localStorage -> disk
-        const diskAuth = disk.authState && typeof disk.authState === "object" && disk.authState.accessToken ? disk.authState : null;
-        if (diskAuth) {
-          authState = diskAuth;
-          try { localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(diskAuth)); } catch {}
-        } else if (authState?.accessToken) {
-          pushBack.authState = authState;
-        }
+          // 2. Qianwen Auth State: prefer valid disk state, otherwise migrate localStorage -> disk
+          const diskAuth = disk.authState && typeof disk.authState === "object" && disk.authState.accessToken ? disk.authState : null;
+          if (diskAuth) {
+            authState = diskAuth;
+            try { localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(diskAuth)); } catch {}
+          } else if (authState?.accessToken) {
+            pushBack.authState = authState;
+          }
 
-        // 3. Quota State: prefer newer lastSyncedAt between disk and localStorage
-        const diskQuota = disk.quotaState && typeof disk.quotaState === "object" ? disk.quotaState : null;
-        if (diskQuota && ((diskQuota.lastSyncedAt || 0) >= (quotaState.lastSyncedAt || 0) || !quotaState.configured)) {
-          quotaState = { ...quotaState, ...diskQuota };
-          try { localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(quotaState)); } catch {}
-        } else if (quotaState.configured) {
-          pushBack.quotaState = quotaState;
-        }
+          // 3. Quota State: prefer newer lastSyncedAt between disk and localStorage
+          const diskQuota = disk.quotaState && typeof disk.quotaState === "object" ? disk.quotaState : null;
+          if (diskQuota && ((diskQuota.lastSyncedAt || 0) >= (quotaState.lastSyncedAt || 0) || !quotaState.configured)) {
+            quotaState = { ...quotaState, ...diskQuota };
+            try { localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(quotaState)); } catch {}
+          } else if (quotaState.configured) {
+            pushBack.quotaState = quotaState;
+          }
 
-        if (Object.keys(pushBack).length) {
-          await persistNativeState(pushBack);
+          if (Object.keys(pushBack).length) {
+            await persistNativeState(pushBack);
+          }
         }
       } catch {}
       refreshKeyUI();
       refreshAuthUI();
       renderQuotaUI();
+      await loadHistory();
       if (isQianwenLoggedIn()) syncQuotaFromAccount(false);
     }
 
     refreshKeyUI();
     refreshAuthUI();
     selectModel("happywan");
-    loadHistory();
     hydrateNativeState();
     setTimeout(() => checkDesktopUpdate(false), 1800);
     setInterval(() => checkDesktopUpdate(false), 6 * 3600 * 1000);
