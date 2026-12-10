@@ -724,7 +724,7 @@
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
         <div style="color:var(--muted);font-size:12px;line-height:1.55;">
-          BYOK 模式：密钥仅保存在当前浏览器/桌面端本地，不会留在服务端。<br/>
+          BYOK 模式：桌面端会永久落盘保存在本机 <code>~/Library/Application Support/QianwenMultimodalStudio/state.json</code>（仅本机 0600 权限，重启/换端口/自动更新不丢失）；网页端仅保存在当前浏览器本地。<br/>
           请前往 <a href="https://platform.qianwenai.com/home/api-keys" target="_blank" style="color:var(--lime);">千问工作台 API Keys</a> 复制 <b>sk-sp-</b> 开头的 Token Plan 专属密钥。
         </div>
         <input id="apiKeyInput" class="input-dark" type="password" placeholder="sk-sp-..." />
@@ -1186,9 +1186,22 @@
         return def;
       }
     }
+    let nativeStateSupported = false;
+    let cachedApiKey = "";
+
+    function persistNativeState(patch) {
+      if (!nativeStateSupported) return Promise.resolve();
+      return fetch("/api/local/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      }).catch(() => {});
+    }
+
     let quotaState = loadQuotaState();
     function saveQuotaState() {
       try { localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(quotaState)); } catch {}
+      persistNativeState({ quotaState });
     }
 
     function fmtCredits(n) {
@@ -1578,7 +1591,7 @@
     };
 
     function currentModel() { return MODELS.find(m => m.id === state.modelId) || MODELS[0]; }
-    function getApiKey() { return (localStorage.getItem("hw_token_plan_key") || "").trim(); }
+    function getApiKey() { return (cachedApiKey || localStorage.getItem("hw_token_plan_key") || "").trim(); }
 
     function refreshKeyUI() {
       const k = getApiKey();
@@ -1589,8 +1602,11 @@
       document.getElementById("apiKeyInput").value = getApiKey();
       document.getElementById("keyModal").classList.add("open");
     }
-    function saveApiKey() {
-      localStorage.setItem("hw_token_plan_key", document.getElementById("apiKeyInput").value.trim());
+    async function saveApiKey() {
+      const val = document.getElementById("apiKeyInput").value.trim();
+      cachedApiKey = val;
+      try { localStorage.setItem("hw_token_plan_key", val); } catch {}
+      await persistNativeState({ apiKey: val });
       refreshKeyUI();
       closeModal("keyModal");
     }
@@ -2789,6 +2805,7 @@
         if (obj) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(obj));
         else localStorage.removeItem(AUTH_STORAGE_KEY);
       } catch {}
+      persistNativeState({ authState: obj || null });
       refreshAuthUI();
     }
 
@@ -3165,11 +3182,59 @@
       }
     }
 
+    async function hydrateNativeState() {
+      try {
+        const res = await fetch("/api/local/state");
+        const data = await readJsonSafe(res);
+        if (!data?.supported) return;
+        nativeStateSupported = true;
+        const disk = data.state || {};
+        const pushBack = {};
+
+        // 1. API Key: prefer disk, otherwise migrate localStorage -> disk
+        const localKey = (localStorage.getItem("hw_token_plan_key") || "").trim();
+        const diskKey = typeof disk.apiKey === "string" ? disk.apiKey.trim() : "";
+        if (diskKey) {
+          cachedApiKey = diskKey;
+          try { localStorage.setItem("hw_token_plan_key", diskKey); } catch {}
+        } else if (localKey) {
+          cachedApiKey = localKey;
+          pushBack.apiKey = localKey;
+        }
+
+        // 2. Qianwen Auth State: prefer valid disk state, otherwise migrate localStorage -> disk
+        const diskAuth = disk.authState && typeof disk.authState === "object" && disk.authState.accessToken ? disk.authState : null;
+        if (diskAuth) {
+          authState = diskAuth;
+          try { localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(diskAuth)); } catch {}
+        } else if (authState?.accessToken) {
+          pushBack.authState = authState;
+        }
+
+        // 3. Quota State: prefer newer lastSyncedAt between disk and localStorage
+        const diskQuota = disk.quotaState && typeof disk.quotaState === "object" ? disk.quotaState : null;
+        if (diskQuota && ((diskQuota.lastSyncedAt || 0) >= (quotaState.lastSyncedAt || 0) || !quotaState.configured)) {
+          quotaState = { ...quotaState, ...diskQuota };
+          try { localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(quotaState)); } catch {}
+        } else if (quotaState.configured) {
+          pushBack.quotaState = quotaState;
+        }
+
+        if (Object.keys(pushBack).length) {
+          await persistNativeState(pushBack);
+        }
+      } catch {}
+      refreshKeyUI();
+      refreshAuthUI();
+      renderQuotaUI();
+      if (isQianwenLoggedIn()) syncQuotaFromAccount(false);
+    }
+
     refreshKeyUI();
     refreshAuthUI();
     selectModel("happywan");
     loadHistory();
-    if (isQianwenLoggedIn()) syncQuotaFromAccount(false);
+    hydrateNativeState();
     setTimeout(() => checkDesktopUpdate(false), 1800);
     setInterval(() => checkDesktopUpdate(false), 6 * 3600 * 1000);
   </script>

@@ -66,6 +66,7 @@ async function handleAuthPoll(request) {
     const cp = raw?.Data?.Credentials;
     const cs = raw?.credentials;
     const accessToken = cp?.AccessToken ?? cs?.access_token ?? "";
+    const refreshToken = cp?.RefreshToken ?? cs?.refresh_token ?? "";
     const expiresAt = cp?.ExpireTime ?? cs?.expire_time ?? "";
     const up = cp?.User;
     const us = cs?.user;
@@ -74,7 +75,7 @@ async function handleAuthPoll(request) {
       : us
       ? { id: us.id, email: us.email || "", aliyunId: us.aliyunId || us.organization || "" }
       : { email: "", aliyunId: "" };
-    return jsonResp({ status: "complete", credentials: { accessToken, expiresAt, user } });
+    return jsonResp({ status: "complete", credentials: { accessToken, refreshToken, expiresAt, user } });
   } catch (err) {
     return jsonResp({ status: "error", detail: String(err) }, 502);
   }
@@ -377,6 +378,9 @@ export default {
     }
     if (request.method === "GET" && url.pathname === "/api/app/update-check") {
       return jsonResp({ supported: false, repo: "FIONN191/happywan-studio" });
+    }
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/local/state") {
+      return jsonResp({ supported: false });
     }
 
     if (env.ASSETS) {

@@ -307,6 +307,15 @@ final class LocalProxyServer {
             return
         }
 
+        if req.method == "GET" && path == "/api/local/state" {
+            handleGetLocalState(fd: fd)
+            return
+        }
+        if req.method == "POST" && path == "/api/local/state" {
+            handleSaveLocalState(fd: fd, body: req.body)
+            return
+        }
+
         if req.method == "GET" && path == "/api/app/update-check" {
             handleUpdateCheck(fd: fd)
             return
@@ -519,6 +528,7 @@ final class LocalProxyServer {
         let cp = dataObj["Credentials"] as? [String: Any]
         let cs = root["credentials"] as? [String: Any]
         let accessToken = (cp?["AccessToken"] as? String) ?? (cs?["access_token"] as? String) ?? ""
+        let refreshToken = (cp?["RefreshToken"] as? String) ?? (cs?["refresh_token"] as? String) ?? ""
         let expiresAt = (cp?["ExpireTime"] as? String) ?? (cs?["expire_time"] as? String) ?? ""
         var userOut: [String: Any] = ["email": "", "aliyunId": ""]
         if let up = cp?["User"] as? [String: Any] {
@@ -530,13 +540,18 @@ final class LocalProxyServer {
             userOut["email"] = (us["email"] as? String) ?? ""
             userOut["aliyunId"] = (us["aliyunId"] as? String) ?? (us["organization"] as? String) ?? ""
         }
+        let credsObj: [String: Any] = [
+            "accessToken": accessToken,
+            "refreshToken": refreshToken,
+            "expiresAt": expiresAt,
+            "user": userOut
+        ]
+        if !accessToken.isEmpty {
+            _ = mergeAndWritePersistentState(["authState": credsObj])
+        }
         sendJSON(fd: fd, status: 200, obj: [
             "status": "complete",
-            "credentials": [
-                "accessToken": accessToken,
-                "expiresAt": expiresAt,
-                "user": userOut
-            ]
+            "credentials": credsObj
         ])
     }
 
@@ -758,6 +773,169 @@ final class LocalProxyServer {
             "remainingPct": remainingPct,
             "endAt": endAt
         ])
+    }
+
+    private let stateLock = NSLock()
+
+    private func persistentStateFileURL() -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home
+            .appendingPathComponent("Library/Application Support/QianwenMultimodalStudio", isDirectory: true)
+            .appendingPathComponent("state.json")
+    }
+
+    private func readSqliteKeyValue(dbPath: String, key: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        p.arguments = [dbPath, "SELECT hex(value) FROM ItemTable WHERE key='\(key)' LIMIT 1;"]
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard p.terminationStatus == 0 else { return nil }
+        let hexStr = (String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hexStr.isEmpty && hexStr.count % 2 == 0 else { return nil }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(hexStr.count / 2)
+        var idx = hexStr.startIndex
+        while idx < hexStr.endIndex {
+            let next = hexStr.index(idx, offsetBy: 2)
+            if let b = UInt8(hexStr[idx..<next], radix: 16) {
+                bytes.append(b)
+            } else {
+                return nil
+            }
+            idx = next
+        }
+        // WebKit LocalStorage stores values as UTF-16LE (or UTF-8)
+        if let s16 = String(data: Data(bytes), encoding: .utf16LittleEndian), !s16.contains("\0") {
+            return s16
+        }
+        return String(data: Data(bytes), encoding: .utf8)
+    }
+
+    private func migrateLegacyWebKitStateIfNeeded(_ existing: [String: Any]) -> [String: Any] {
+        var state = existing
+        let needKey = (state["apiKey"] as? String)?.isEmpty ?? true
+        let needAuth = state["authState"] == nil || state["authState"] is NSNull
+        let needQuota = state["quotaState"] == nil || state["quotaState"] is NSNull
+        guard needKey || needAuth || needQuota else { return state }
+
+        let fm = FileManager.default
+        let baseDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/WebKit/com.qianwen.happywan-studio/WebsiteData/Default")
+        guard let enumerator = fm.enumerator(at: baseDir, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return state
+        }
+        var dbs: [(path: String, mtime: Date)] = []
+        for case let fileURL as URL in enumerator {
+            if fileURL.lastPathComponent == "localstorage.sqlite3" {
+                let mtime = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+                dbs.append((fileURL.path, mtime))
+            }
+        }
+        // Newest WebKit origin first so freshest login/quota wins, while still picking up apiKey from older origin
+        dbs.sort { $0.mtime > $1.mtime }
+        var changed = false
+        for db in dbs {
+            if (state["apiKey"] as? String)?.isEmpty ?? true {
+                if let k = readSqliteKeyValue(dbPath: db.path, key: "hw_token_plan_key")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   k.hasPrefix("sk-sp-") {
+                    state["apiKey"] = k
+                    changed = true
+                }
+            }
+            if state["authState"] == nil || state["authState"] is NSNull {
+                if let raw = readSqliteKeyValue(dbPath: db.path, key: "hw_qianwen_auth_v1"),
+                   let d = raw.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                   let tok = obj["accessToken"] as? String, !tok.isEmpty {
+                    state["authState"] = obj
+                    changed = true
+                }
+            }
+            if state["quotaState"] == nil || state["quotaState"] is NSNull {
+                if let raw = readSqliteKeyValue(dbPath: db.path, key: "hw_quota_state_v1"),
+                   let d = raw.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                    state["quotaState"] = obj
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            writePersistentStateUnlocked(state)
+        }
+        return state
+    }
+
+    private func readPersistentStateUnlocked() -> [String: Any] {
+        let url = persistentStateFileURL()
+        var state: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            state = obj
+        }
+        return migrateLegacyWebKitStateIfNeeded(state)
+    }
+
+    private func writePersistentStateUnlocked(_ state: [String: Any]) {
+        let url = persistentStateFileURL()
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted]) {
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
+
+    private func mergeAndWritePersistentState(_ patch: [String: Any]) -> [String: Any] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var state = readPersistentStateUnlocked()
+        for (k, v) in patch {
+            if v is NSNull {
+                state.removeValue(forKey: k)
+            } else {
+                state[k] = v
+            }
+        }
+        state["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
+        writePersistentStateUnlocked(state)
+        return state
+    }
+
+    private func handleGetLocalState(fd: Int32) {
+        stateLock.lock()
+        let state = readPersistentStateUnlocked()
+        stateLock.unlock()
+        sendJSON(fd: fd, status: 200, obj: [
+            "supported": true,
+            "port": Int(self.port),
+            "path": persistentStateFileURL().path,
+            "state": state
+        ])
+    }
+
+    private func handleSaveLocalState(fd: Int32, body: Data) {
+        guard let patch = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            sendJSON(fd: fd, status: 400, obj: ["ok": false, "error": "Invalid JSON body"])
+            return
+        }
+        var allowedPatch: [String: Any] = [:]
+        for key in ["apiKey", "authState", "quotaState"] {
+            if let v = patch[key] {
+                allowedPatch[key] = v
+            }
+        }
+        let merged = mergeAndWritePersistentState(allowedPatch)
+        sendJSON(fd: fd, status: 200, obj: ["ok": true, "state": merged])
     }
 
     private func currentAppVersion() -> String {
